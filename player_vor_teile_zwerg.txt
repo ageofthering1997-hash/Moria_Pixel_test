@@ -1,0 +1,295 @@
+extends CharacterBody3D
+## Spielfigur: Zwerg als Pixel-Bild (8 Richtungen, PixelLab) mit Kamera hinter dem Ruecken (wie EthrA).
+## Steuerung: WASD laufen, Shift rennen, Strg Ausweichrolle, Leertaste springen, Maus dreht die Kamera,
+## Esc gibt die Maus frei, Klick faengt sie wieder ein.
+
+@export var speed := 3.6
+@export var sprint_speed := 6.5
+@export var accel := 28.0            # wie schnell er losläuft
+@export var decel := 36.0            # wie schnell er abbremst
+@export var jump_velocity := 5.0
+@export var gravity := 20.0
+@export var mouse_sensitivity := 0.003
+@export var camera_distance := 3.0   # (vorher 4.5) Kamera naeher dran
+@export var camera_height := 1.05    # (vorher 1.4) Kamera tiefer
+@export var camera_fov := 60.0       # (vorher 70)
+
+# --- Zwergen-Bild (gleiches System wie die Orks in main.gd) ---
+const ZW_DIR := "res://textures/zwerg_wache/"   # Zwergenwache (PixelLab 256 px, Helm, blaue Tunika) — vorher zwerg_pd
+const ZW_DIRS := ["south", "south-east", "east", "north-east", "north", "north-west", "west", "south-west"]
+const ZW_SC := 123.0           # Pixel pro Meter (Figur ca. 178 px hoch = ca. 1,45 m)
+const ZW_CANVAS := 256.0
+const ZW_GROUND := 220.0       # Zeile der Fusssohlen in der Leinwand
+const ZW_MID := 0.72           # Koerpermitte ueber den Fuessen (fuer die Ersatz-Rolle)
+const ZW_WALK_FPS := 10.0      # Laufbilder pro Sekunde
+const ZW_RUN_FPS := 14.0       # Rennbilder pro Sekunde
+const ZW_TILT := 0.55
+const ZW_LIFT := 0.6
+const ZW_TURN := 14.0          # wie schnell sich der Zwerg in Laufrichtung dreht
+
+# --- Ausweichrolle ---
+const ROLL_TIME := 0.42        # Dauer in Sekunden
+const ROLL_SPEED := 8.5        # Tempo waehrend der Rolle
+const ROLL_COOLDOWN := 0.3     # Pause nach der Rolle
+
+var _yaw := 0.0
+var _pitch := -0.18
+var _pivot: Node3D
+var _cam: Camera3D
+var _sprite: MeshInstance3D
+var _mat: StandardMaterial3D
+var _shadow: MeshInstance3D
+var _tex := {}
+var _walk := {}
+var _run := {}
+var _roll := {}
+var _facing := 0.0             # Blickrichtung des Zwergs (wie rotation.y bei den Orks)
+var _moving := false
+var _sprinting := false
+var _anim := 0.0               # Bildzaehler fuer Laufen/Rennen
+var _roll_t := 0.0             # Restzeit der Rolle
+var _roll_cd := 0.0
+var _roll_dir := Vector3.FORWARD
+var _roll_req := false
+
+
+func _ready() -> void:
+	# Fluessiger: Physik so oft rechnen wie der Bildschirm Bilder zeigt (mind. 60)
+	var hz := DisplayServer.screen_get_refresh_rate()
+	if hz > 60.0:
+		Engine.physics_ticks_per_second = int(roundf(minf(hz, 240.0)))
+
+	# Kollision (Zwerg: klein und breit)
+	var shape := CapsuleShape3D.new()
+	shape.radius = 0.4
+	shape.height = 1.4
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	col.position.y = 0.7
+	add_child(col)
+
+	_make_sprite()
+
+	# Kamera-Aufhaengung
+	_pivot = Node3D.new()
+	_pivot.position.y = camera_height
+	add_child(_pivot)
+
+	var arm := SpringArm3D.new()
+	arm.spring_length = camera_distance
+	arm.margin = 0.2
+	arm.add_excluded_object(get_rid())
+	_pivot.add_child(arm)
+
+	_cam = Camera3D.new()
+	_cam.current = true
+	_cam.fov = camera_fov
+	arm.add_child(_cam)
+
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	_apply_look()
+
+
+func _load_tex(path: String) -> Texture2D:
+	var tex = load(path)
+	if tex != null:
+		return tex as Texture2D
+	var img := Image.load_from_file(ProjectSettings.globalize_path(path))
+	if img == null or img.is_empty():
+		return null
+	return ImageTexture.create_from_image(img)
+
+
+func _load_frames(prefix: String, dn: String) -> Array:
+	# laedt <prefix>_<richtung>_0.png, _1.png ... solange Dateien da sind
+	var frames: Array = []
+	for i in 16:
+		var p := ZW_DIR + prefix + "_" + dn + "_%d.png" % i
+		if not (ResourceLoader.exists(p) or FileAccess.file_exists(p)):
+			break
+		frames.append(_load_tex(p))
+	return frames
+
+
+func _make_sprite() -> void:
+	for dn in ZW_DIRS:
+		_tex[dn] = _load_tex(ZW_DIR + str(dn) + ".png")
+		_walk[dn] = _load_frames("walk", dn)
+		_run[dn] = _load_frames("run", dn)     # fehlt -> schnellere Laufbilder
+		_roll[dn] = _load_frames("roll", dn)   # fehlt -> Bild dreht sich einmal (Ersatz)
+	_mat = StandardMaterial3D.new()
+	_mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+	_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+	_mat.alpha_scissor_threshold = 0.5
+	_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_mat.roughness = 1.0
+	_mat.metallic_specular = 0.0
+	_mat.albedo_texture = _tex["south"]
+	var q := QuadMesh.new()
+	var s := ZW_CANVAS / ZW_SC
+	q.size = Vector2(s, s)
+	q.center_offset = Vector3(0.0, (ZW_GROUND - ZW_CANVAS / 2.0) / ZW_SC, 0.0)   # Fuesse auf dem Boden
+	_sprite = MeshInstance3D.new()
+	_sprite.mesh = q
+	_sprite.material_override = _mat
+	_sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_sprite.top_level = true   # Lage wird jedes Bild selbst gesetzt
+	add_child(_sprite)
+	# Schatten: flacher Pixel-Fleck unter den Fuessen
+	var sm := StandardMaterial3D.new()
+	sm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	sm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	sm.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+	sm.albedo_texture = _shadow_tex()
+	sm.render_priority = -1
+	var sq := PlaneMesh.new()
+	sq.size = Vector2(0.9, 0.7)
+	_shadow = MeshInstance3D.new()
+	_shadow.mesh = sq
+	_shadow.material_override = sm
+	_shadow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_shadow.position = Vector3(0.0, 0.02, 0.0)
+	add_child(_shadow)
+
+
+func _shadow_tex() -> Texture2D:
+	var img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	for y in 16:
+		for x in 16:
+			var r := Vector2((x + 0.5 - 8.0) / 8.0, (y + 0.5 - 8.0) / 8.0).length()
+			var a := 0.0
+			if r < 0.55:
+				a = 0.75
+			elif r < 0.8:
+				a = 0.55
+			elif r < 1.0:
+				a = 0.3
+			img.set_pixel(x, y, Color(0.02, 0.02, 0.05, a))
+	return ImageTexture.create_from_image(img)
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		_yaw -= event.relative.x * mouse_sensitivity
+		_pitch = clamp(_pitch - event.relative.y * mouse_sensitivity, -1.2, 0.5)
+		_apply_look()
+	elif event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE:
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		elif event.keycode == KEY_CTRL:
+			_roll_req = true
+	elif event is InputEventMouseButton and event.pressed:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _apply_look() -> void:
+	_pivot.rotation = Vector3(_pitch, _yaw, 0.0)
+
+
+func _physics_process(delta: float) -> void:
+	var input := Vector2.ZERO
+	if Input.is_physical_key_pressed(KEY_W):
+		input.y -= 1.0
+	if Input.is_physical_key_pressed(KEY_S):
+		input.y += 1.0
+	if Input.is_physical_key_pressed(KEY_A):
+		input.x -= 1.0
+	if Input.is_physical_key_pressed(KEY_D):
+		input.x += 1.0
+
+	var dir := Vector3(input.x, 0.0, input.y).rotated(Vector3.UP, _yaw)
+	if dir.length() > 0.0:
+		dir = dir.normalized()
+
+	_sprinting = Input.is_physical_key_pressed(KEY_SHIFT)
+	var s := sprint_speed if _sprinting else speed
+
+	# weich anfahren und abbremsen statt sofort volle Geschwindigkeit
+	var hv := Vector2(velocity.x, velocity.z)
+	var tv := Vector2(dir.x, dir.z) * s
+	hv = hv.move_toward(tv, (accel if tv.length() > 0.0 else decel) * delta)
+
+	# Ausweichrolle (Strg): in Laufrichtung, im Stand nach vorne
+	_roll_cd = maxf(_roll_cd - delta, 0.0)
+	if _roll_req and _roll_t <= 0.0 and _roll_cd <= 0.0 and is_on_floor():
+		_roll_dir = dir if dir.length() > 0.0 else Vector3(sin(_facing), 0.0, cos(_facing))
+		_facing = atan2(_roll_dir.x, _roll_dir.z)
+		_roll_t = ROLL_TIME
+	_roll_req = false
+	if _roll_t > 0.0:
+		_roll_t -= delta
+		hv = Vector2(_roll_dir.x, _roll_dir.z) * ROLL_SPEED
+		if _roll_t <= 0.0:
+			_roll_cd = ROLL_COOLDOWN
+			hv = hv.normalized() * minf(hv.length(), s)
+
+	velocity.x = hv.x
+	velocity.z = hv.y
+
+	if not is_on_floor():
+		velocity.y -= gravity * delta
+	elif _roll_t <= 0.0 and Input.is_physical_key_pressed(KEY_SPACE):
+		velocity.y = jump_velocity
+
+	move_and_slide()
+
+	# Zwerg dreht sich weich in Laufrichtung, Bilder laufen passend zum Tempo
+	var hs := Vector2(velocity.x, velocity.z).length()
+	_moving = hs > 0.4
+	if dir.length() > 0.0 and _roll_t <= 0.0:
+		_facing = lerp_angle(_facing, atan2(dir.x, dir.z), clampf(ZW_TURN * delta, 0.0, 1.0))
+	if _moving:
+		var running := _sprinting and hs > speed + 0.5
+		var fps := ZW_RUN_FPS if running else ZW_WALK_FPS
+		var ref := sprint_speed if running else speed
+		_anim += delta * fps * clampf(hs / ref, 0.5, 1.2)
+
+
+func _process(_delta: float) -> void:
+	if _sprite == null or _cam == null:
+		return
+	var cpos := _cam.global_position
+	var to_cam := cpos - global_position
+	# Richtung nach Blickwinkel: Kamera vor ihm = south (gleiche Rechnung wie bei den Orks)
+	var d := to_cam.rotated(Vector3.UP, -_facing)
+	var yaw := rad_to_deg(atan2(d.x, d.z))
+	var idx := posmod(int(roundf(-yaw / 45.0)), 8)
+	var dn: String = ZW_DIRS[idx]
+	var t2: Texture2D = _tex[dn]
+	var spin := 0.0
+	if _roll_t > 0.0:
+		var p := clampf(1.0 - _roll_t / ROLL_TIME, 0.0, 0.999)
+		var rf: Array = _roll[dn]
+		if rf.size() > 0:
+			t2 = rf[int(p * rf.size())]
+		else:
+			# Ersatz bis die Roll-Animation da ist: Bild dreht sich einmal um die Koerpermitte
+			var wf0: Array = _walk[dn]
+			if wf0.size() > 0:
+				t2 = wf0[0]
+			var right := _cam.global_transform.basis.x
+			spin = -signf(_roll_dir.dot(right) + 0.001) * p * TAU
+	elif _moving:
+		var frames: Array = _walk[dn]
+		if _sprinting and (_run[dn] as Array).size() > 0:
+			frames = _run[dn]
+		if frames.size() > 0:
+			t2 = frames[int(_anim) % frames.size()]
+	if _mat.albedo_texture != t2:
+		_mat.albedo_texture = t2
+	# zur Kamera drehen, von oben leicht nach hinten neigen, ein Stueck zur Kamera schieben (wie bei den Orks)
+	var horiz := Vector2(to_cam.x, to_cam.z).length()
+	var elev := atan2(to_cam.y - 1.0, maxf(horiz, 0.01))
+	var tilt := clampf(elev, 0.0, deg_to_rad(80.0)) * ZW_TILT
+	var face := atan2(to_cam.x, to_cam.z)
+	var dist := maxf(to_cam.length(), ZW_LIFT + 0.5)
+	var k := (dist - ZW_LIFT) / dist
+	var b0 := Basis(Vector3.UP, face) * Basis(Vector3.RIGHT, -tilt)
+	var gt := Transform3D()
+	gt.basis = (b0 * Basis(Vector3.BACK, spin)).scaled(Vector3(k, k, k))
+	gt.origin = global_position + to_cam / dist * ZW_LIFT
+	if spin != 0.0:
+		# um die Koerpermitte drehen statt um die Fuesse
+		var mid := Vector3(0.0, ZW_MID, 0.0)
+		gt.origin += (b0 * mid - b0 * Basis(Vector3.BACK, spin) * mid) * k
+	_sprite.global_transform = gt

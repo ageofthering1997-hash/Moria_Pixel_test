@@ -1,0 +1,7 @@
+# Godot 4: Zwischenspeicher, wird beim Oeffnen neu erzeugt
+.godot/
+/android/
+# Betriebssystem
+Thumbs.db
+desktop.ini
+.DS_Store

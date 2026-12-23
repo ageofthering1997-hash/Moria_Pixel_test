@@ -1,0 +1,345 @@
+extends Node3D
+## Baut eine grosse dunkle Moria-Testhalle komplett per Code:
+## Boden (Pixel-Textur, nahtlos gekachelt), Waende, zwei Saeulenreihen,
+## blaue Kristall-Lichter und eine Spielfigur mit Third-Person-Kamera.
+
+# --- Einstellungen zum Anpassen -------------------------------------------
+# Welche Boden-Textur benutzt wird (Dateien liegen im Ordner textures/):
+const FLOOR_TEXTURE := "res://textures/boden_b_kante.png"
+# Wie viele Meter eine Textur-Kachel in der Welt deckt (kleiner = feinere Pixel):
+const TILE_METERS := 2.0
+# Grosse der Halle in Metern (X = Breite, Y = Laenge):
+const HALL_SIZE := Vector2(40.0, 120.0)
+const FLOOR_MARGIN := 4.0   # Boden ragt so viel ueber die Hallenkante (unter die Waende)
+const PILLAR_HEIGHT := 26.0   # Zielhoehe; das FBX wird automatisch skaliert
+const PILLAR_SPACING := 14.0
+const PILLAR_X := 10.0
+const PILLAR_MESH := "res://models/sm_dw_pillar_a.fbx"
+const PILLAR_TEXTURE := "res://textures/saeule_stein_hd_grau.png"
+const PILLAR_WIDTH := 6.6     # Fallbackbreite fuer Bounds und Kollision (Meter)
+# Felswand: Stuecke aus den umgewandelten Cave-Modellen (models/fels_a.obj, fels_b.obj)
+const ROCK_A := "res://models/fels_a.obj"   # 10.3 m breit, 13.2 m hoch (Originalgroesse)
+const ROCK_B := "res://models/fels_b.obj"   # 8.1 m breit, 15.4 m hoch
+const ROCK_TEXTURE := "res://textures/saeule_stein.png"
+const WALL_H := 30.0          # Hoehe der Felswand in Metern
+const ROCK_DEPTH := 0.7       # 1.0 = Originaltiefe, kleiner = flacher
+const ROCK_OVERLAP := 1.5     # Ueberlappung der Stuecke in Metern
+const ROCK_SINK := 2.5        # so tief stehen die Felsstuecke im Boden (keine Luecke unten)
+# ---------------------------------------------------------------------------
+
+var _stone_material: StandardMaterial3D
+var _pillar_material: StandardMaterial3D
+var _pillar_source: Resource
+var _pillar_world_width: float = PILLAR_WIDTH
+var _rock_material: StandardMaterial3D
+var _rock_meshes: Array[Mesh] = []
+var _rock_scales: Array[float] = []
+
+
+func _ready() -> void:
+	_stone_material = StandardMaterial3D.new()
+	_stone_material.albedo_color = Color(0.24, 0.25, 0.27)  # dunkelgrau, nicht zu dunkel
+	_stone_material.roughness = 0.95
+
+	# Saeulen-Material: Pixel-Steintextur, "triplanar" = wird von allen Seiten
+	# auf das Modell projiziert, daher keine UV-Karte noetig.
+	_pillar_material = StandardMaterial3D.new()
+	_pillar_material.albedo_texture = load(PILLAR_TEXTURE)
+	_pillar_material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS
+	_pillar_material.uv1_triplanar = true
+	_pillar_material.uv1_scale = Vector3(1.0, 1.0, 1.0)  # 1 Textur = 1 Meter
+	_pillar_material.roughness = 0.95
+	_pillar_source = load(PILLAR_MESH)
+
+	# Felswand-Material: dunkelgrauer Stein, von allen Seiten projiziert (4 m pro Kachel)
+	_rock_material = StandardMaterial3D.new()
+	_rock_material.albedo_texture = load(ROCK_TEXTURE)
+	_rock_material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS
+	_rock_material.uv1_triplanar = true
+	_rock_material.uv1_scale = Vector3(0.25, 0.25, 0.25)
+	_rock_material.roughness = 0.95
+	_rock_material.cull_mode = BaseMaterial3D.CULL_DISABLED   # von beiden Seiten sichtbar, kein Durchsehen
+	_rock_meshes.append(load(ROCK_A))
+	_rock_meshes.append(load(ROCK_B))
+	# Skalierung, damit jedes Stueck genau WALL_H hoch wird
+	_rock_scales.append((WALL_H + ROCK_SINK) / 13.17)
+	_rock_scales.append((WALL_H + ROCK_SINK) / 15.37)
+
+	_setup_environment()
+	_build_floor()
+	_build_walls()
+	_build_pillars()
+	_build_far_gate_glow()
+	_spawn_player()
+
+
+func _setup_environment() -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.01, 0.015, 0.02)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.30, 0.36, 0.46)
+	env.ambient_light_energy = 0.7
+	env.fog_enabled = true
+	env.fog_light_color = Color(0.04, 0.06, 0.09)
+	env.fog_density = 0.010
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+
+
+func _build_floor() -> void:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_texture = load(FLOOR_TEXTURE)
+	# Nearest = harte Pixel, nichts wird weichgezeichnet.
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS
+	var floor_size := HALL_SIZE + Vector2(FLOOR_MARGIN * 2.0, FLOOR_MARGIN * 2.0)
+	mat.uv1_scale = Vector3(floor_size.x / TILE_METERS, floor_size.y / TILE_METERS, 1.0)
+	mat.roughness = 0.9
+
+	var mesh := PlaneMesh.new()
+	mesh.size = floor_size
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = mat
+	add_child(mi)
+
+	var body := StaticBody3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = Vector3(floor_size.x, 1.0, floor_size.y)
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	col.position.y = -0.5
+	body.add_child(col)
+	add_child(body)
+
+
+func _add_box(size: Vector3, pos: Vector3) -> void:
+	var body := StaticBody3D.new()
+	body.position = pos
+	var mesh := BoxMesh.new()
+	mesh.size = size
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = _stone_material
+	body.add_child(mi)
+	var shape := BoxShape3D.new()
+	shape.size = size
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	body.add_child(col)
+	add_child(body)
+
+
+func _build_walls() -> void:
+	# Linke/rechte Wand und Stirnwaende; Vorderseite zeigt jeweils in die Halle.
+	_add_rock_line(Vector3(-HALL_SIZE.x / 2.0, 0.0, 0.0), deg_to_rad(90.0), HALL_SIZE.y)
+	_add_rock_line(Vector3(HALL_SIZE.x / 2.0, 0.0, 0.0), deg_to_rad(-90.0), HALL_SIZE.y)
+	_add_rock_line(Vector3(0.0, 0.0, -HALL_SIZE.y / 2.0), 0.0, HALL_SIZE.x)
+	_add_rock_line(Vector3(0.0, 0.0, HALL_SIZE.y / 2.0), deg_to_rad(180.0), HALL_SIZE.x)
+
+
+func _add_rock_line(origin: Vector3, rot_y: float, length: float) -> void:
+	var root := Node3D.new()
+	root.position = origin
+	root.rotation.y = rot_y
+	add_child(root)
+
+	# Dunkle Fuell-Wand hinter den Felsstuecken: reicht bis unter den Boden, schliesst alle Luecken.
+	var back := StaticBody3D.new()
+	back.position = Vector3(0.0, (WALL_H - ROCK_SINK) / 2.0, -1.6)
+	var box := BoxMesh.new()
+	box.size = Vector3(length + 4.0, WALL_H + ROCK_SINK, 2.0)
+	var bmi := MeshInstance3D.new()
+	bmi.mesh = box
+	bmi.material_override = _rock_material
+	back.add_child(bmi)
+	# Notfall-Kollision direkt hinter dem Fels (die echte Kollision folgt dem Fels, siehe unten)
+	var shape := BoxShape3D.new()
+	shape.size = Vector3(length + 4.0, WALL_H + ROCK_SINK, 3.0)
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	col.position = Vector3(0.0, 0.0, -0.4)   # relativ zu back (z=-1.6): Vorderkante bei z=-0.1
+	back.add_child(col)
+	root.add_child(back)
+
+	# Felsstuecke nebeneinander (A, B, A, B ...), je ROCK_OVERLAP ueberlappend.
+	# Die Anzahl wird so gewaehlt, dass die Stuecke die Wandlaenge fast ohne Dehnung fuellen.
+	var base_w := [10.34 * _rock_scales[0], 8.07 * _rock_scales[1]]
+	var best_n := 1
+	var best_f := 0.0
+	var best_diff := 1000.0
+	var sum_w := 0.0
+	for n in range(1, 12):
+		sum_w += base_w[(n - 1) % 2]
+		var f := (length + ROCK_OVERLAP * (n - 1)) / sum_w
+		if absf(f - 1.0) < best_diff:
+			best_diff = absf(f - 1.0)
+			best_n = n
+			best_f = f
+	var cursor := -length / 2.0
+	for i in best_n:
+		var k := i % 2
+		var w: float = base_w[k] * best_f      # Breite nach Streckung in Laengsrichtung
+		var mi := MeshInstance3D.new()
+		mi.mesh = _rock_meshes[k]
+		mi.material_override = _rock_material
+		mi.position = Vector3(cursor + w / 2.0, -ROCK_SINK, 0.0)
+		var sc := Vector3(_rock_scales[k] * best_f, _rock_scales[k], ROCK_DEPTH)
+		mi.scale = sc
+		root.add_child(mi)
+		# Kollision folgt exakt der sichtbaren Felsflaeche (Koerper bekommt keine Skalierung,
+		# deshalb werden die Dreiecke vorher skaliert).
+		var faces: PackedVector3Array = _rock_meshes[k].get_faces()
+		for j in faces.size():
+			var p := faces[j]
+			faces[j] = Vector3(p.x * sc.x, p.y * sc.y, p.z * sc.z)
+		var cshape := ConcavePolygonShape3D.new()
+		cshape.set_faces(faces)
+		cshape.backface_collision = true
+		var cbody := StaticBody3D.new()
+		cbody.position = mi.position
+		var ccol := CollisionShape3D.new()
+		ccol.shape = cshape
+		cbody.add_child(ccol)
+		root.add_child(cbody)
+		cursor += w - ROCK_OVERLAP
+
+
+func _build_pillars() -> void:
+	var z := -HALL_SIZE.y / 2.0 + 8.0
+	var index := 0
+	while z <= HALL_SIZE.y / 2.0 - 8.0:
+		for side in [-1.0, 1.0]:
+			var x: float = PILLAR_X * side
+			_add_pillar(Vector3(x, 0.0, z))
+			# Blaues Kristall-Licht an jeder zweiten Saeule (zur Hallenmitte hin)
+			if index % 2 == 0:
+				_add_crystal_light(Vector3(x - side * (_pillar_world_width / 2.0 + 0.6), 3.0, z))
+		z += PILLAR_SPACING
+		index += 1
+
+
+func _apply_pillar_material(node: Node) -> void:
+	if node is MeshInstance3D:
+		(node as MeshInstance3D).material_override = _pillar_material
+	for child in node.get_children():
+		_apply_pillar_material(child)
+
+
+func _collect_pillar_bounds(node: Node, parent_transform: Transform3D, state: Dictionary) -> void:
+	var local_transform := Transform3D.IDENTITY
+	if node is Node3D:
+		local_transform = (node as Node3D).transform
+	var transform_to_root := parent_transform * local_transform
+
+	if node is MeshInstance3D:
+		var mesh_instance := node as MeshInstance3D
+		if mesh_instance.mesh != null:
+			var transformed_bounds: AABB = transform_to_root * mesh_instance.get_aabb()
+			if not state["found"]:
+				state["bounds"] = transformed_bounds
+				state["found"] = true
+			else:
+				var previous_bounds: AABB = state["bounds"]
+				state["bounds"] = previous_bounds.merge(transformed_bounds)
+
+	for child in node.get_children():
+		_collect_pillar_bounds(child, transform_to_root, state)
+
+
+func _add_pillar(pos: Vector3) -> void:
+	var body := StaticBody3D.new()
+	body.position = pos
+
+	var model_root: Node3D
+	if _pillar_source is PackedScene:
+		var instantiated: Node = (_pillar_source as PackedScene).instantiate()
+		if not (instantiated is Node3D):
+			push_error("Das FBX muss eine Node3D-Szene enthalten.")
+			return
+		model_root = instantiated as Node3D
+	elif _pillar_source is Mesh:
+		var mesh_instance := MeshInstance3D.new()
+		mesh_instance.mesh = _pillar_source as Mesh
+		model_root = mesh_instance
+	else:
+		push_error("Das Pfeilermodell konnte nicht geladen werden: " + PILLAR_MESH)
+		return
+
+	_apply_pillar_material(model_root)
+	var bounds_state := {"found": false, "bounds": AABB()}
+	_collect_pillar_bounds(model_root, Transform3D.IDENTITY, bounds_state)
+	var model_bounds: AABB
+	if bounds_state["found"]:
+		model_bounds = bounds_state["bounds"]
+	else:
+		model_bounds = AABB(
+			Vector3(-PILLAR_WIDTH / 2.0, 0.0, -PILLAR_WIDTH / 2.0),
+			Vector3(PILLAR_WIDTH, PILLAR_HEIGHT, PILLAR_WIDTH)
+		)
+
+	var scale_factor := PILLAR_HEIGHT / maxf(model_bounds.size.y, 0.001)
+	var scaled_size := model_bounds.size * scale_factor
+	_pillar_world_width = maxf(scaled_size.x, scaled_size.z)
+
+	var normalized_root := Node3D.new()
+	normalized_root.scale = Vector3.ONE * scale_factor
+	normalized_root.position = Vector3(
+		-(model_bounds.position.x + model_bounds.size.x / 2.0) * scale_factor,
+		-model_bounds.position.y * scale_factor,
+		-(model_bounds.position.z + model_bounds.size.z / 2.0) * scale_factor
+	)
+	normalized_root.add_child(model_root)
+	body.add_child(normalized_root)
+
+	var shape := BoxShape3D.new()
+	shape.size = Vector3(
+		maxf(scaled_size.x * 0.85, 0.2),
+		PILLAR_HEIGHT,
+		maxf(scaled_size.z * 0.85, 0.2)
+	)
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	col.position.y = PILLAR_HEIGHT / 2.0
+	body.add_child(col)
+	add_child(body)
+
+func _add_crystal_light(pos: Vector3) -> void:
+	var light := OmniLight3D.new()
+	light.position = pos
+	light.light_color = Color(0.45, 0.75, 1.0)
+	light.light_energy = 3.0
+	light.omni_range = 16.0
+	add_child(light)
+
+	var mesh := SphereMesh.new()
+	mesh.radius = 0.25
+	mesh.height = 0.5
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.5, 0.8, 1.0)
+	mat.emission_enabled = true
+	mat.emission = Color(0.45, 0.75, 1.0)
+	mat.emission_energy_multiplier = 3.0
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = mat
+	mi.position = pos
+	add_child(mi)
+
+
+func _build_far_gate_glow() -> void:
+	# Warmes Licht am Ende der Halle, wie in den Moria-Referenzbildern.
+	var light := OmniLight3D.new()
+	light.position = Vector3(0.0, 5.0, -HALL_SIZE.y / 2.0 + 4.0)
+	light.light_color = Color(1.0, 0.55, 0.25)
+	light.light_energy = 6.0
+	light.omni_range = 30.0
+	add_child(light)
+
+
+func _spawn_player() -> void:
+	var player := CharacterBody3D.new()
+	player.set_script(load("res://player.gd"))
+	player.position = Vector3(0.0, 1.0, HALL_SIZE.y / 2.0 - 8.0)
+	add_child(player)
